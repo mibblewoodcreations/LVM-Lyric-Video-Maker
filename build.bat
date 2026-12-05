@@ -1,0 +1,11 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+python -m pip install -r requirements.txt || exit /b 1
+if not exist "assets\icon.ico" python tools\make_icon.py
+set BIN=
+if exist "bin\ffmpeg.exe" (set BIN=--add-binary "bin\ffmpeg.exe;bin") else echo WARNING: bin\ffmpeg.exe not found - the exe will fall back to ffmpeg on PATH.
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name LyricVideoMaker ^
+  --icon "assets\icon.ico" --add-data "assets\icon.ico;assets" %BIN% main.py || exit /b 1
+echo.
+echo Built: dist\LyricVideoMaker.exe
