@@ -6,23 +6,26 @@ import os
 import shutil
 import tempfile
 import time
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 
-from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtGui import QFont, QIcon, QPixmap
+from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
+from PySide6.QtGui import QFont, QFontDatabase, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFontComboBox, QFormLayout,
-    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
     QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 from . import ffmpeg as ff
+from . import align, fonts
 from . import theme
 from .ass import generate_ass
+from .editor import TimingEditor
 from .lrc import LrcError, check_fits_audio, parse_lrc, read_lrc_file, resolve
-from .presets import BUILTIN, Preset, delete_preset, load_user_presets, save_preset
+from .presets import (BUILTIN, ENTER_FX, EXIT_FX, GROUPS, HIGHLIGHTS, LAYOUTS, Preset, delete_preset,
+                      load_user_presets, preset_from_dict, save_preset)
 from .theme import icon
-from .widgets import ColorButton, DropZone, Job, PreviewLabel, Section, Worker
+from .widgets import Collapsible, ColorButton, DropZone, Job, PreviewLabel, Section, SliderRow, Worker
 
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".m4a", ".ogg"}
 LYRIC_EXT = {".lrc", ".txt"}
@@ -66,6 +69,9 @@ class MainWindow(QMainWindow):
         self.nvenc: tuple[bool, str] | None = None   # None = still detecting
         self.render_job: Job | None = None
         self.preview_job: Job | None = None
+        self.clip_job: Job | None = None
+        self.clip_dirs: list[str] = []
+        self._fontfiles: set[str] = set()
         self.pending = False
         self.rtmp = self.ptmp = None
         self.render_args: dict = {}
@@ -172,6 +178,11 @@ class MainWindow(QMainWindow):
             z.browse.connect(lambda k=k: self._browse(k))
             z.cleared.connect(lambda k=k: self._clear(k))
             files.body.addWidget(z)
+        self.edit_btn = QPushButton(" Timing Editor…")
+        self.edit_btn.setIcon(icon("stopwatch", theme.TEXT))
+        self.edit_btn.setToolTip("Tap-along word timing, waveform fine-tune and optional auto-alignment")
+        self.edit_btn.clicked.connect(self._open_editor)
+        files.body.addWidget(self.edit_btn)
         v.addWidget(files)
 
         st = Section("Style", "palette")
@@ -190,42 +201,11 @@ class MainWindow(QMainWindow):
         ph.addWidget(dele)
         st.body.addLayout(ph)
 
-        self.font = QFontComboBox()
-        self.bold = QCheckBox("Bold")
-        fh = QHBoxLayout()
-        fh.addWidget(self.font, 1)
-        fh.addWidget(self.bold)
-        st.body.addLayout(fh)
-        self.size = QSpinBox()
-        self.size.setRange(12, 300)
-        self.pos = QComboBox()
-        self.pos.addItems(["bottom", "middle", "top"])
-        self.unsung, self.sung, self.ocol = ColorButton(), ColorButton(), ColorButton()
-        self.owidth, self.shadow, self.blur = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
-        for w in (self.owidth, self.shadow):
-            w.setRange(0, 20)
-            w.setSingleStep(0.5)
-        self.blur.setRange(0, 10)
-        self.blur.setSingleStep(0.5)
-        g = QGridLayout()
-        g.setHorizontalSpacing(10)
-        cells = [("Size", self.size), ("Position", self.pos), ("Unsung", self.unsung), ("Sung", self.sung),
-                 ("Outline", self.ocol), ("Width", self.owidth), ("Shadow", self.shadow), ("Glow", self.blur)]
-        for i, (lbl, w) in enumerate(cells):
-            r, c = divmod(i, 2)
-            g.addWidget(QLabel(lbl), r, c * 2)
-            g.addWidget(w, r, c * 2 + 1)
-        g.setColumnStretch(1, 1)
-        g.setColumnStretch(3, 1)
-        st.body.addLayout(g)
-        self.nextline = QCheckBox("Show next line (dimmed)")
-        st.body.addWidget(self.nextline)
+        self.ctl: dict[str, QWidget] = {}
+        self._style_sections(st)
         v.addWidget(st)
-        for sig in (self.font.currentFontChanged, self.size.valueChanged, self.bold.toggled,
-                    self.unsung.changed, self.sung.changed, self.ocol.changed, self.owidth.valueChanged,
-                    self.shadow.valueChanged, self.blur.valueChanged, self.pos.currentIndexChanged,
-                    self.nextline.toggled):
-            sig.connect(self._schedule_preview)
+
+        v.addWidget(self._align_section())
 
         out = Section("Output", "file-export")
         form = QFormLayout()
@@ -262,6 +242,242 @@ class MainWindow(QMainWindow):
         sc.setWidget(content)
         return sc
 
+    # ---------- timing editor / auto-alignment settings ----------
+    def _open_editor(self):
+        if not self.exe:
+            return self._error(FFMPEG_MSG)
+        if not (self.paths["audio"] and self.paths["lrc"]):
+            return self._error("Load an audio file and a lyrics (.lrc) file first.")
+        try:
+            self.editor = TimingEditor(self, self.exe, self.paths["audio"], self.paths["lrc"], self.audio_dur,
+                                       self.settings)
+        except (LrcError, OSError) as e:
+            return self._error(str(e))
+        self.editor.saved.connect(lambda p: self._load("lrc", p))
+        self.editor.show()
+
+    def _align_section(self):
+        sec = Section("Auto-alignment", "magic")
+        self.provider = QComboBox()
+        for k, n in align.PROVIDERS.items():
+            self.provider.addItem(n, k)
+        self.key_edit = QLineEdit()
+        self.key_edit.setEchoMode(QLineEdit.Password)
+        self.key_edit.setPlaceholderText("API key")
+        self.key_status = QLabel("")
+        self.key_status.setObjectName("muted")
+        self.key_status.setWordWrap(True)
+        row = QHBoxLayout()
+        for text, fn in ((" Save key", self._save_key), (" Test key", self._test_key), (" Remove", self._remove_key)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        note = QLabel("Optional. The key is kept in Windows Credential Manager, never in a file or log. "
+                      "Auto-alignment uploads the song to the provider and is billed to your account.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        for w in (self.provider, self.key_edit):
+            sec.body.addWidget(w)
+        sec.body.addLayout(row)
+        sec.body.addWidget(self.key_status)
+        sec.body.addWidget(note)
+        self._refresh_key_status()
+        return sec
+
+    def _refresh_key_status(self):
+        self.key_status.setText("A key is stored." if align.get_key() else "No key set. Auto-alignment is off.")
+
+    def _save_key(self):
+        k = self.key_edit.text().strip()
+        if not k:
+            return self.key_status.setText("Type a key first.")
+        try:
+            align.set_key(k)
+        except align.AlignError as e:
+            return self.key_status.setText(str(e))
+        self.key_edit.clear()
+        self._refresh_key_status()
+
+    def _remove_key(self):
+        align.delete_key()
+        self._refresh_key_status()
+
+    def _test_key(self):
+        k = self.key_edit.text().strip() or align.get_key() or ""
+        self.key_status.setText("Testing…")
+
+        def done(r):
+            if isinstance(r, align.AlignError):
+                self.key_status.setText(str(r))
+            elif isinstance(r, Exception):
+                self.key_status.setText("Test failed unexpectedly.")
+            else:
+                self.key_status.setText(f"Key works (account: {r}).")
+        self._run(lambda: align.Replicate().test_key(k), done)
+
+    # ---------- style controls ----------
+    def _add(self, field: str, w: QWidget) -> QWidget:
+        self.ctl[field] = w
+        sig = (w.currentIndexChanged if isinstance(w, QComboBox) else
+               w.toggled if isinstance(w, QCheckBox) else w.changed if isinstance(w, ColorButton) else
+               w.valueChanged)
+        sig.connect(self._schedule_preview)
+        return w
+
+    @staticmethod
+    def _combo(mapping: dict) -> QComboBox:
+        c = QComboBox()
+        for k, v in mapping.items():
+            c.addItem(v, k)
+        return c
+
+    @staticmethod
+    def _spin(lo, hi, step=1, dec=0, suffix=""):
+        w = QDoubleSpinBox() if dec else QSpinBox()
+        if dec:
+            w.setDecimals(dec)
+        w.setRange(lo, hi)
+        w.setSingleStep(step)
+        if suffix:
+            w.setSuffix(suffix)
+        return w
+
+    def _style_sections(self, st):
+        add, sec = self._add, {}
+        for name, open_ in (("Font", True), ("Layout", True), ("Animation", False), ("Highlight", False),
+                            ("Text Style", False), ("Background Box", False)):
+            sec[name] = Collapsible(name, open_)
+            st.body.addWidget(sec[name])
+        # Font
+        f = sec["Font"].body
+        self.font = QComboBox()
+        self.font.currentIndexChanged.connect(self._on_font)
+        lf = QPushButton(" Load custom font…")
+        lf.setIcon(icon("font", theme.TEXT))
+        lf.setToolTip("Copy a .ttf / .otf into %APPDATA%\\LyricVideoMaker\\fonts and use it")
+        lf.clicked.connect(self._load_font)
+        self._populate_fonts()
+        f.addRow("Font", self.font)
+        f.addRow("", lf)
+        f.addRow("Size", add("size", self._spin(12, 400)))
+        # Layout
+        f = sec["Layout"].body
+        f.addRow("Mode", add("layout", self._combo(LAYOUTS)))
+        f.addRow("Position", add("position", self._combo({"bottom": "Bottom", "middle": "Middle", "top": "Top"})))
+        # Animation
+        f = sec["Animation"].body
+        f.addRow("Entrance", add("enter", self._combo(ENTER_FX)))
+        f.addRow("Exit", add("exit", self._combo(EXIT_FX)))
+        f.addRow("Duration", add("anim_ms", SliderRow(0, 1500, 120, " ms")))
+        # Highlight
+        f = sec["Highlight"].body
+        f.addRow("Effect", add("highlight", self._combo(HIGHLIGHTS)))
+        f.addRow("Intensity", add("intensity", SliderRow(0, 100, 50, "%")))
+        f.addRow("Unsung colour", add("unsung", ColorButton()))
+        f.addRow("Sung colour", add("sung", ColorButton()))
+        f.addRow("Gradient fill", add("gradient", QCheckBox("Sung colour blends to the colour below")))
+        f.addRow("Gradient end", add("sung2", ColorButton("#FF3B6B")))
+        # Text style
+        f = sec["Text Style"].body
+        f.addRow("Outline colour", add("outline_color", ColorButton()))
+        f.addRow("Outline width", add("outline_width", self._spin(0, 20, 0.5, 1)))
+        f.addRow("Shadow colour", add("shadow_color", ColorButton()))
+        f.addRow("Shadow distance", add("shadow", self._spin(0, 20, 0.5, 1)))
+        f.addRow("Shadow opacity", add("shadow_opacity", SliderRow(0, 100, 61, "%")))
+        f.addRow("Soft blur", add("blur", self._spin(0, 10, 0.5, 1)))
+        f.addRow("Letter spacing", add("letter_spacing", self._spin(-5, 40, 0.5, 1, " px")))
+        f.addRow("Line spacing", add("line_spacing", self._spin(50, 250, 5, 0, " %")))
+        row = QHBoxLayout()
+        for field, text in (("bold", "Bold"), ("italic", "Italic"), ("uppercase", "UPPERCASE")):
+            row.addWidget(add(field, QCheckBox(text)))
+        row.addStretch()
+        f.addRow("", row)
+        # Background box
+        f = sec["Background Box"].body
+        f.addRow("", add("box", QCheckBox("Show box behind lyrics")))
+        f.addRow("Colour", add("box_color", ColorButton("#000000")))
+        f.addRow("Opacity", add("box_opacity", SliderRow(0, 100, 55, "%")))
+        f.addRow("Padding", add("box_padding", self._spin(0, 120, 2, 0, " px")))
+
+    @staticmethod
+    def _get(w):
+        if isinstance(w, QComboBox):
+            return w.currentData()
+        if isinstance(w, QCheckBox):
+            return w.isChecked()
+        if isinstance(w, ColorButton):
+            return w.color()
+        return w.value()
+
+    @staticmethod
+    def _put(w, v):
+        if isinstance(w, QComboBox):
+            w.setCurrentIndex(max(w.findData(v), 0))
+        elif isinstance(w, QCheckBox):
+            w.setChecked(bool(v))
+        elif isinstance(w, ColorButton):
+            w.set_color(v)
+        else:
+            w.setValue(v)
+
+    # ---------- fonts ----------
+    def _register_font(self, path: str) -> list[str]:
+        fid = QFontDatabase.addApplicationFont(path)
+        self._fontfiles.add(path)
+        return QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+
+    def _populate_fonts(self, select: str | None = None):
+        """Bundled + custom fonts first (each name drawn in its own font), then a few installed ones."""
+        keep = select or (self.font.currentData() if self.font.count() else None)
+        fams = [fam for fam, _ in fonts.BUNDLED]
+        for _, rel in fonts.BUNDLED:
+            self._register_font(str(fonts.bundled_dir() / rel))
+        custom: list[str] = []
+        for f in fonts.font_files(fonts.user_fonts_dir()):
+            custom += [c for c in self._register_font(str(f)) if c not in fams and c not in custom]
+        installed = set(QFontDatabase.families())
+        system = [s for s in ("Arial", "Segoe UI", "Impact", "Courier New") if s in installed]
+        self.font.blockSignals(True)
+        self.font.clear()
+        for fam in sorted(fams) + sorted(custom) + system:
+            self._font_item(fam)
+        self.font.blockSignals(False)
+        if keep:
+            self._set_font(keep)
+        self._on_font()
+
+    def _font_item(self, fam: str):
+        self.font.addItem(fam, fam)
+        self.font.setItemData(self.font.count() - 1, QFont(fam, 14), Qt.FontRole)
+
+    def _set_font(self, fam: str):
+        i = self.font.findData(fam)
+        if i < 0:  # e.g. a preset that names an installed font that isn't in the short list
+            self._font_item(fam)
+            i = self.font.count() - 1
+        self.font.setCurrentIndex(i)
+
+    def _on_font(self, *_):
+        fam = self.font.currentData()
+        if fam:
+            self.font.setFont(QFont(fam, 11))
+        self._schedule_preview()
+
+    def _load_font(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Load custom font", self.dirs.get("font", ""),
+                                           "Fonts (*.ttf *.otf)")
+        if not p:
+            return
+        try:
+            dest = fonts.install_custom_font(p)
+        except (OSError, ValueError) as e:
+            return self._error(f"Could not load the font:\n{e}")
+        self.dirs["font"] = os.path.dirname(p)
+        fams = self._register_font(str(dest))
+        if not fams:
+            return self._error("Qt could not read that font file.")
+        self._populate_fonts(fams[0])
+
     def _right_panel(self):
         w = QWidget()
         v = QVBoxLayout(w)
@@ -274,9 +490,14 @@ class MainWindow(QMainWindow):
         rb = QPushButton(" Refresh")
         rb.setIcon(icon("sync-alt", theme.TEXT))
         rb.clicked.connect(self._preview)
+        self.clip_btn = QPushButton(" Preview 5s clip")
+        self.clip_btn.setIcon(icon("film", theme.TEXT))
+        self.clip_btn.setToolTip("Render 5 seconds from the scrubber position and play it (shows animations)")
+        self.clip_btn.clicked.connect(self._clip)
         h.addWidget(ic)
         h.addWidget(t)
         h.addStretch()
+        h.addWidget(self.clip_btn)
         h.addWidget(rb)
         v.addLayout(h)
         self.preview = PreviewLabel()
@@ -311,37 +532,40 @@ class MainWindow(QMainWindow):
     def _reload_presets(self, select: str | None = None):
         self.preset.blockSignals(True)
         self.preset.clear()
+        groups: dict[str, list[Preset]] = {g: [] for g in GROUPS}
         for p in BUILTIN + load_user_presets():
-            self.preset.addItem(p.name, p)
+            groups[p.group if p.group in groups else "Custom"].append(p)
+        bold = QFont()
+        bold.setBold(True)
+        for g in GROUPS:
+            if not groups[g]:
+                continue
+            self.preset.addItem(g.upper())  # non-selectable group header
+            head = self.preset.model().item(self.preset.count() - 1)
+            head.setEnabled(False)
+            head.setFont(bold)
+            for p in groups[g]:
+                self.preset.addItem(p.name, p)
         self.preset.blockSignals(False)
-        if select:
-            self.preset.setCurrentIndex(max(self.preset.findText(select), 0))
+        i = self.preset.findText(select) if select else -1
+        self.preset.setCurrentIndex(i if i > 0 else 1)
         self._on_preset()
 
     def _on_preset(self, *_):
-        p: Preset = self.preset.currentData()
+        p: Preset | None = self.preset.currentData()
         if p:
             self._apply_preset(p)
             self._schedule_preview()
 
     def _apply_preset(self, p: Preset):
-        self.font.setCurrentFont(QFont(p.font))
-        self.size.setValue(p.size)
-        self.bold.setChecked(p.bold)
-        self.unsung.set_color(p.unsung)
-        self.sung.set_color(p.sung)
-        self.ocol.set_color(p.outline_color)
-        self.owidth.setValue(p.outline_width)
-        self.shadow.setValue(p.shadow)
-        self.blur.setValue(p.blur)
-        self.pos.setCurrentText(p.position)
-        self.nextline.setChecked(p.show_next)
+        self._set_font(p.font)
+        for field, w in self.ctl.items():
+            self._put(w, getattr(p, field))
 
     def _current_preset(self) -> Preset:
-        return Preset(self.preset.currentText(), self.font.currentFont().family(), self.size.value(),
-                      self.bold.isChecked(), self.unsung.color(), self.sung.color(), self.ocol.color(),
-                      self.owidth.value(), self.shadow.value(), self.pos.currentText(), self.blur.value(),
-                      self.nextline.isChecked())
+        d = {field: self._get(w) for field, w in self.ctl.items()}
+        return Preset(name=self.preset.currentText(), font=self.font.currentData() or "Arial", group="Custom",
+                      **d)
 
     def _save_preset(self):
         name, ok = QInputDialog.getText(self, "Save preset", "Preset name:", text=self.preset.currentText())
@@ -351,7 +575,7 @@ class MainWindow(QMainWindow):
         if name in {b.name for b in BUILTIN}:
             name += " (custom)"
         try:
-            save_preset(replace(self._current_preset(), name=name))
+            save_preset(replace(self._current_preset(), name=name, group="Custom"))
         except OSError as e:
             return self._error(f"Could not save preset:\n{e}")
         self._reload_presets(name)
@@ -527,10 +751,91 @@ class MainWindow(QMainWindow):
         w, h = ff.RESOLUTIONS[self.res.currentText()]
         self.png = os.path.join(self.ptmp, "p.png")
         cmd = ff.build_preview_cmd(self.exe, self.paths["bg"] or None, ass, self.png, w, h,
-                                   self.slider.value() / 10, self.bg_dur)
+                                   self.slider.value() / 10, self.bg_dur, self._fontsdir())
         self.preview_job = Job(cmd)
         self.preview_job.finished_ok.connect(self._preview_done)
         self.preview_job.start()
+
+    def _fontsdir(self) -> str | None:
+        try:
+            return fonts.filter_fonts_dir()
+        except OSError:
+            return None
+
+    # ---------- 5 s animated clip ----------
+    def _clip(self):
+        if self.clip_job or self.render_job:
+            return
+        try:
+            if not self.exe:
+                raise UserError(FFMPEG_MSG)
+            if not self.paths["lrc"]:
+                raise UserError("Choose a lyrics (.lrc) file first.")
+            tmp = tempfile.mkdtemp(prefix="lvm_clip_")
+            self.clip_dirs.append(tmp)
+            ass = self._build_ass(tmp, self.audio_dur)
+        except UserError as e:
+            return self._error(str(e))
+        w, h = ff.RESOLUTIONS[self.res.currentText()]
+        audio = self.paths["audio"] if self.paths["audio"] and os.path.isfile(self.paths["audio"]) else None
+        self.clip_out = os.path.join(tmp, "clip.mp4")
+        cmd = ff.build_clip_cmd(self.exe, audio, self.paths["bg"] or None, ass, self.clip_out, w, h,
+                                self.slider.value() / 10, 5.0, self.bg_dur, self._fontsdir())
+        self.clip_btn.setEnabled(False)
+        self.statusBar().showMessage("Rendering 5 s preview clip…")
+        self.clip_job = Job(cmd, 5.0)
+        self.clip_job.finished_ok.connect(self._clip_done)
+        self.clip_job.start()
+
+    def _clip_done(self, ok: bool, msg: str):
+        job, self.clip_job = self.clip_job, None
+        if job:
+            self._release(job)
+        self.clip_btn.setEnabled(True)
+        self.statusBar().clearMessage()
+        if not ok:
+            if msg != "Cancelled":
+                self._error("Preview clip failed:\n\n" + msg[-500:])
+            return
+        self._play_clip(self.clip_out)
+
+    def _play_clip(self, path: str):
+        try:
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+            from PySide6.QtMultimediaWidgets import QVideoWidget
+        except ImportError:
+            return os.startfile(path)  # no Qt multimedia: use the default player
+        dlg = QDialog(self)
+        dlg.setWindowTitle("5 s preview")
+        dlg.resize(960, 540)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(0, 0, 0, 0)
+        vw = QVideoWidget()
+        lay.addWidget(vw)
+        player = QMediaPlayer(dlg)
+        player.setAudioOutput(QAudioOutput(dlg))
+        player.setVideoOutput(vw)
+        player.setLoops(QMediaPlayer.Loops.Infinite)
+        fallback = []
+
+        def failed(*_):
+            if not fallback:
+                fallback.append(1)
+                dlg.close()
+                os.startfile(path)
+
+        def closed(*_):
+            player.stop()
+            player.setSource(QUrl())
+            if not fallback:
+                self._rm(os.path.dirname(path))
+
+        player.errorOccurred.connect(failed)
+        dlg.finished.connect(closed)
+        player.setSource(QUrl.fromLocalFile(path))
+        dlg.show()
+        player.play()
+        self._clip_dlg = dlg
 
     def _preview_done(self, ok: bool, msg: str):
         job, self.preview_job = self.preview_job, None
@@ -577,16 +882,18 @@ class MainWindow(QMainWindow):
         except UserError as e:
             return self._error(str(e))
         w, h = ff.RESOLUTIONS[self.res.currentText()]
-        self.render_args = dict(audio=self.paths["audio"], bg=self.paths["bg"], ass=ass, out=out, w=w, h=h, dur=dur)
+        self.render_args = dict(audio=self.paths["audio"], bg=self.paths["bg"], ass=ass, out=out, w=w, h=h, dur=dur,
+                                fonts=self._fontsdir())
         self._start_render(self._chosen_encoder())
 
     def _start_render(self, encoder: str):
         a = self.render_args
         cmd = ff.build_render_cmd(self.exe, a["audio"], a["bg"], a["ass"], a["out"], a["w"], a["h"], a["dur"],
-                                  encoder)
+                                  encoder, a["fonts"])
         self.render_enc = encoder
         self.bar.setValue(0)
         self.render_btn.setEnabled(False)
+        self.clip_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.t0, self.last_p = time.monotonic(), 0.0
         self.tick.start()
@@ -613,6 +920,7 @@ class MainWindow(QMainWindow):
             self._release(job)
         self.tick.stop()
         self.render_btn.setEnabled(True)
+        self.clip_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
         out = self.render_args.get("out", "")
         el = time.monotonic() - self.t0
@@ -666,10 +974,9 @@ class MainWindow(QMainWindow):
         if not self._saved_style:
             return
         try:
-            known = {f.name for f in fields(Preset)}
-            d = {k: v for k, v in json.loads(self._saved_style).items() if k in known}
-            if d.get("name") == self.preset.currentText():
-                self._apply_preset(Preset(**d))
+            pr = preset_from_dict(json.loads(self._saved_style))
+            if pr.name == self.preset.currentText():
+                self._apply_preset(pr)
         except (ValueError, TypeError):
             pass
 
@@ -687,7 +994,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         self._save_settings()
         self.ptimer.stop()
-        for j in (self.render_job, self.preview_job):
+        for j in (self.render_job, self.preview_job, self.clip_job):
             if j:
                 j.cancel()
                 j.wait(3000)
@@ -695,6 +1002,8 @@ class MainWindow(QMainWindow):
             t.wait(3000)
         self._rm(self.rtmp)
         self._rm(self.ptmp)
+        for d in self.clip_dirs:
+            self._rm(d)
         self._rm(self._thumbdir)
         e.accept()
 

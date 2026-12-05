@@ -37,6 +37,12 @@ def escape_filter_path(path: str) -> str:
     return p.replace(":", "\\:")
 
 
+def ass_filter(ass: str, fontsdir: str | None = None) -> str:
+    """ass filter with an optional fontsdir, so rendering never depends on installed fonts."""
+    f = f"ass='{escape_filter_path(ass)}'"
+    return f + (f":fontsdir='{escape_filter_path(fontsdir)}'" if fontsdir else "")
+
+
 def bg_kind(path: str) -> str:
     ext = os.path.splitext(path)[1].lower()
     if ext in (".png", ".jpg", ".jpeg"):
@@ -75,8 +81,9 @@ def _video_codec_args(encoder: str) -> list[str]:
 
 
 def build_render_cmd(ffmpeg: str, audio: str, bg: str, ass: str, out: str,
-                     w: int, h: int, duration: float | None = None, encoder: str = "libx264") -> list[str]:
-    vf = f"{_fill_filter(w, h)},fps={FPS},subtitles='{escape_filter_path(ass)}',format=yuv420p"
+                     w: int, h: int, duration: float | None = None, encoder: str = "libx264",
+                     fontsdir: str | None = None) -> list[str]:
+    vf = f"{_fill_filter(w, h)},fps={FPS},{ass_filter(ass, fontsdir)},format=yuv420p"
     cmd = [ffmpeg, "-y", "-hide_banner", "-nostats", "-progress", "pipe:1", *_bg_input(bg, w, h), "-i", audio,
            "-map", "0:v:0", "-map", "1:a:0", "-vf", vf, *_video_codec_args(encoder),
            "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart"]
@@ -86,12 +93,28 @@ def build_render_cmd(ffmpeg: str, audio: str, bg: str, ass: str, out: str,
 
 
 def build_preview_cmd(ffmpeg: str, bg: str | None, ass: str, out_png: str,
-                      w: int, h: int, t: float, bg_duration: float | None = None) -> list[str]:
+                      w: int, h: int, t: float, bg_duration: float | None = None,
+                      fontsdir: str | None = None) -> list[str]:
     # Seek the background to its looped position for time t, then shift the frame's PTS to t
     # so the subtitle renders exactly as it would at that moment of the render.
-    vf = f"{_fill_filter(w, h)},setpts=PTS+{t:.3f}/TB,subtitles='{escape_filter_path(ass)}',format=rgb24"
+    vf = f"{_fill_filter(w, h)},setpts=PTS+{t:.3f}/TB,{ass_filter(ass, fontsdir)},format=rgb24"
     return [ffmpeg, "-y", "-hide_banner", *_bg_input(bg, w, h, looped_time(t, bg_duration)),
             "-vf", vf, "-frames:v", "1", "-update", "1", out_png]
+
+
+def build_clip_cmd(ffmpeg: str, audio: str | None, bg: str | None, ass: str, out: str, w: int, h: int,
+                   start: float, length: float = 5.0, bg_duration: float | None = None,
+                   fontsdir: str | None = None) -> list[str]:
+    """Short MP4 of [start, start+length] with audio, for the in-app animation preview."""
+    vf = (f"{_fill_filter(w, h)},fps={FPS},setpts=PTS+{start:.3f}/TB,{ass_filter(ass, fontsdir)},"
+          f"setpts=PTS-STARTPTS,format=yuv420p")
+    cmd = [ffmpeg, "-y", "-hide_banner", "-v", "error", *_bg_input(bg, w, h, looped_time(start, bg_duration))]
+    if audio:
+        cmd += ["-ss", f"{start:.3f}", "-i", audio, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "128k"]
+    else:
+        cmd += ["-map", "0:v:0", "-an"]
+    return cmd + ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                  "-t", f"{length:.3f}", "-movflags", "+faststart", out]
 
 
 _nvenc_cache: dict[str, tuple[bool, str]] = {}

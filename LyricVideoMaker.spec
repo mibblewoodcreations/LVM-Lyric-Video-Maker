@@ -1,12 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import copy_metadata
+
+datas = [('assets/icon.ico', 'assets'), ('fonts', 'fonts')]
+hiddenimports = ['win32ctypes.core']
+datas += copy_metadata('keyring')
+hiddenimports += collect_submodules('keyring.backends')
 
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[('bin/ffmpeg.exe', 'bin')],
-    datas=[('assets/icon.ico', 'assets')],
-    hiddenimports=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

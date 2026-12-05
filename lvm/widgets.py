@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPixmap
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout)
+from PySide6.QtWidgets import (QFormLayout, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSlider,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from . import ffmpeg as ff
 from .theme import ACCENT, MUTED, icon
@@ -86,6 +87,67 @@ class Section(QFrame):
         self.body = QVBoxLayout()
         self.body.setSpacing(8)
         outer.addLayout(self.body)
+
+
+class Collapsible(QWidget):
+    """Header button that folds a QFormLayout (.body) away."""
+
+    def __init__(self, title: str, expanded: bool = False):
+        super().__init__()
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 2, 0, 2)
+        v.setSpacing(6)
+        self.btn = QToolButton()
+        self.btn.setText(" " + title)
+        self.btn.setCheckable(True)
+        self.btn.setChecked(expanded)
+        self.btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btn.setStyleSheet("QToolButton{border:none;font-weight:600;text-align:left;padding:4px 0;}")
+        self.btn.toggled.connect(self._toggle)
+        self.box = QWidget()
+        self.body = QFormLayout(self.box)
+        self.body.setContentsMargins(4, 2, 0, 6)
+        self.body.setHorizontalSpacing(10)
+        self.body.setLabelAlignment(Qt.AlignLeft)
+        v.addWidget(self.btn)
+        v.addWidget(self.box)
+        self._toggle(expanded)
+
+    def _toggle(self, on: bool):
+        self.btn.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+        self.box.setVisible(on)
+
+
+class SliderRow(QWidget):
+    """Horizontal slider with a live value label."""
+    valueChanged = Signal(int)
+
+    def __init__(self, lo: int, hi: int, value: int, suffix: str = ""):
+        super().__init__()
+        self.suffix = suffix
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(lo, hi)
+        self.label = QLabel()
+        self.label.setMinimumWidth(56)
+        self.label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(self.slider, 1)
+        h.addWidget(self.label)
+        self.slider.valueChanged.connect(self._changed)
+        self.slider.setValue(value)
+        self._changed(value)
+
+    def _changed(self, v: int):
+        self.label.setText(f"{v}{self.suffix}")
+        self.valueChanged.emit(v)
+
+    def value(self) -> int:
+        return self.slider.value()
+
+    def setValue(self, v: int):
+        self.slider.setValue(int(v))
 
 
 class DropZone(QFrame):
