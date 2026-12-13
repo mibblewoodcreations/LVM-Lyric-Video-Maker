@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QFormLayout, QFrame, QHBoxLayout, QLabel, QPushBu
                                QToolButton, QVBoxLayout, QWidget)
 
 from . import ffmpeg as ff
+from .vizrender import Cancel
 from .theme import ACCENT, MUTED, icon
 
 
@@ -42,6 +43,28 @@ class Job(QThread):
         self.runner.cancel()
 
 
+class FuncJob(QThread):
+    """Job-compatible thread for the Python-side visualizer: fn(cancel, progress_cb) -> (ok, message)."""
+    progress = Signal(float)
+    finished_ok = Signal(bool, str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn, self.token = fn, Cancel()
+
+    def run(self):
+        try:
+            ok, msg = self.fn(self.token, self.progress.emit)
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, f"{type(e).__name__}: {e}"
+        if self.token.cancelled:
+            ok, msg = False, "Cancelled"
+        self.finished_ok.emit(ok, msg)
+
+    def cancel(self):
+        self.token.cancel()
+
+
 class ColorButton(QPushButton):
     changed = Signal()
 
@@ -59,9 +82,9 @@ class ColorButton(QPushButton):
         return self._c
 
     def _pick(self):
-        from PySide6.QtWidgets import QColorDialog
-        c = QColorDialog.getColor(QColor(self._c), self)
-        if c.isValid():
+        from .colordialog import pick_color
+        c = pick_color(self, QColor(self._c))
+        if c is not None and c.isValid():
             self.set_color(c.name().upper())
             self.changed.emit()
 
@@ -104,6 +127,7 @@ class Collapsible(QWidget):
         self.btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.btn.setStyleSheet("QToolButton{border:none;font-weight:600;text-align:left;padding:4px 0;}")
+        self.btn.setProperty("wheelBlock", True)  # header never reacts to the wheel
         self.btn.toggled.connect(self._toggle)
         self.box = QWidget()
         self.body = QFormLayout(self.box)

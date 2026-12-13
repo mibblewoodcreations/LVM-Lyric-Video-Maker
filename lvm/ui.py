@@ -18,14 +18,16 @@ from PySide6.QtWidgets import (
 
 from . import ffmpeg as ff
 from . import align, fonts
-from . import theme
+from . import theme, vizrender
+from .vizsettings import viz_from_dict
+from .viz_ui import VizPanel
 from .ass import generate_ass
 from .editor import TimingEditor
 from .lrc import LrcError, check_fits_audio, parse_lrc, read_lrc_file, resolve
 from .presets import (BUILTIN, ENTER_FX, EXIT_FX, GROUPS, HIGHLIGHTS, LAYOUTS, Preset, delete_preset,
                       load_user_presets, preset_from_dict, save_preset)
 from .theme import icon
-from .widgets import Collapsible, ColorButton, DropZone, Job, PreviewLabel, Section, SliderRow, Worker
+from .widgets import Collapsible, ColorButton, DropZone, FuncJob, Job, PreviewLabel, Section, SliderRow, Worker
 
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".m4a", ".ogg"}
 LYRIC_EXT = {".lrc", ".txt"}
@@ -89,6 +91,7 @@ class MainWindow(QMainWindow):
         self._load_settings()
         self._reload_presets(self._saved_preset)
         self._apply_saved_style()
+        self._apply_saved_viz()
         self._update_enc_label()
         if self.exe:
             self._run(lambda: ff.detect_nvenc(self.exe), self._nvenc_ready)
@@ -204,6 +207,9 @@ class MainWindow(QMainWindow):
         self.ctl: dict[str, QWidget] = {}
         self._style_sections(st)
         v.addWidget(st)
+
+        self.viz = VizPanel(self, self._schedule_preview)
+        v.addWidget(self.viz.section)
 
         v.addWidget(self._align_section())
 
@@ -506,6 +512,7 @@ class MainWindow(QMainWindow):
         self.tlabel = QLabel("0:00")
         self.tlabel.setMinimumWidth(80)
         self.slider = QSlider(Qt.Horizontal)
+        self.slider.setProperty("wheelFree", True)  # scrubber keeps its normal wheel behaviour
         self.slider.setRange(0, 1800)
         self.slider.valueChanged.connect(self._on_scrub)
         sh.addWidget(self.tlabel)
@@ -715,7 +722,9 @@ class MainWindow(QMainWindow):
     def _error(self, msg: str):
         QMessageBox.critical(self, "Lyric Video Maker", msg)
 
-    def _build_ass(self, tmp: str, dur: float | None) -> str:
+    def _build_ass(self, tmp: str, dur: float | None) -> str | None:
+        if not self.paths["lrc"]:
+            return None   # visualizer-only: no lyrics
         try:
             lines = parse_lrc(read_lrc_file(self.paths["lrc"]))
             if dur:
@@ -729,6 +738,12 @@ class MainWindow(QMainWindow):
             fh.write(ass)
         return path
 
+    def _viz_req(self, ass, w, h, **kw) -> vizrender.VizRequest:
+        audio = self.paths["audio"] if self.paths["audio"] and os.path.isfile(self.paths["audio"]) else None
+        bg = self.paths["bg"] if self.paths["bg"] and os.path.isfile(self.paths["bg"]) else None
+        return vizrender.VizRequest(self.exe, self.viz.settings(), w, h, audio=audio, bg=bg, bg_duration=self.bg_dur,
+                                    ass=ass, fontsdir=self._fontsdir(), audio_dur=self.audio_dur, **kw)
+
     def _preview(self):
         if self.preview_job:
             self.pending = True
@@ -737,7 +752,8 @@ class MainWindow(QMainWindow):
             return
         if not self.exe:
             return self.preview.show_message(FFMPEG_MSG)
-        if not self.paths["lrc"]:
+        viz = self.viz.is_on()
+        if not self.paths["lrc"] and not viz:
             return self.preview.show_message("Drop a lyrics (.lrc) file to see a live preview")
         for k in ("lrc", "audio", "bg"):
             if self.paths[k] and not os.path.isfile(self.paths[k]):
@@ -750,6 +766,12 @@ class MainWindow(QMainWindow):
             return self.preview.show_message(str(e))
         w, h = ff.RESOLUTIONS[self.res.currentText()]
         self.png = os.path.join(self.ptmp, "p.png")
+        if viz:
+            req, png, t = self._viz_req(ass, w, h), self.png, self.slider.value() / 10
+            self.preview_job = FuncJob(lambda c, p: vizrender.render_still(req, t, png, c))
+            self.preview_job.finished_ok.connect(self._preview_done)
+            self.preview_job.start()
+            return
         cmd = ff.build_preview_cmd(self.exe, self.paths["bg"] or None, ass, self.png, w, h,
                                    self.slider.value() / 10, self.bg_dur, self._fontsdir())
         self.preview_job = Job(cmd)
@@ -769,7 +791,7 @@ class MainWindow(QMainWindow):
         try:
             if not self.exe:
                 raise UserError(FFMPEG_MSG)
-            if not self.paths["lrc"]:
+            if not self.paths["lrc"] and not self.viz.is_on():
                 raise UserError("Choose a lyrics (.lrc) file first.")
             tmp = tempfile.mkdtemp(prefix="lvm_clip_")
             self.clip_dirs.append(tmp)
@@ -779,6 +801,14 @@ class MainWindow(QMainWindow):
         w, h = ff.RESOLUTIONS[self.res.currentText()]
         audio = self.paths["audio"] if self.paths["audio"] and os.path.isfile(self.paths["audio"]) else None
         self.clip_out = os.path.join(tmp, "clip.mp4")
+        if self.viz.is_on():
+            req = self._viz_req(ass, w, h, out=self.clip_out, start=self.slider.value() / 10, length=5.0, fast=True)
+            self.clip_btn.setEnabled(False)
+            self.statusBar().showMessage("Rendering 5 s preview clip…")
+            self.clip_job = FuncJob(lambda c, p: vizrender.render_video(req, p, c))
+            self.clip_job.finished_ok.connect(self._clip_done)
+            self.clip_job.start()
+            return
         cmd = ff.build_clip_cmd(self.exe, audio, self.paths["bg"] or None, ass, self.clip_out, w, h,
                                 self.slider.value() / 10, 5.0, self.bg_dur, self._fontsdir())
         self.clip_btn.setEnabled(False)
@@ -861,17 +891,18 @@ class MainWindow(QMainWindow):
         try:
             if not self.exe:
                 raise UserError(FFMPEG_MSG)
-            if not self.paths["lrc"]:
+            viz = self.viz.is_on()
+            if not self.paths["lrc"] and not viz:
                 raise UserError("Choose a lyrics (.lrc) file.")
             if not self.paths["audio"]:
                 raise UserError("Choose an audio file.")
-            if not self.paths["bg"]:
+            if not self.paths["bg"] and not viz:
                 raise UserError("Choose a background (GIF, MP4, PNG or JPG).")
             out = self.out.text().strip()
             if not out:
                 raise UserError("Choose an output path.")
             for label, k in (("Lyrics", "lrc"), ("Audio", "audio"), ("Background", "bg")):
-                if not os.path.isfile(self.paths[k]):
+                if self.paths[k] and not os.path.isfile(self.paths[k]):
                     raise UserError(f"{label} file not found:\n{self.paths[k]}")
             dur = self.audio_dur or ff.probe_duration(self.exe, self.paths["audio"])
             if not dur:
@@ -883,13 +914,11 @@ class MainWindow(QMainWindow):
             return self._error(str(e))
         w, h = ff.RESOLUTIONS[self.res.currentText()]
         self.render_args = dict(audio=self.paths["audio"], bg=self.paths["bg"], ass=ass, out=out, w=w, h=h, dur=dur,
-                                fonts=self._fontsdir())
+                                fonts=self._fontsdir(), viz=self._viz_req(ass, w, h, out=out) if viz else None)
         self._start_render(self._chosen_encoder())
 
     def _start_render(self, encoder: str):
         a = self.render_args
-        cmd = ff.build_render_cmd(self.exe, a["audio"], a["bg"], a["ass"], a["out"], a["w"], a["h"], a["dur"],
-                                  encoder, a["fonts"])
         self.render_enc = encoder
         self.bar.setValue(0)
         self.render_btn.setEnabled(False)
@@ -899,7 +928,12 @@ class MainWindow(QMainWindow):
         self.tick.start()
         self._tick()
         self.statusBar().showMessage(f"Rendering with {ff.ENCODERS[encoder]}…")
-        self.render_job = Job(cmd, a["dur"])
+        if a["viz"]:
+            req = replace(a["viz"], encoder=encoder, length=None, audio_dur=a["dur"])
+            self.render_job = FuncJob(lambda c, p: vizrender.render_video(req, p, c))
+        else:
+            self.render_job = Job(ff.build_render_cmd(self.exe, a["audio"], a["bg"], a["ass"], a["out"], a["w"],
+                                                      a["h"], a["dur"], encoder, a["fonts"]), a["dur"])
         self.render_job.progress.connect(self._on_progress)
         self.render_job.finished_ok.connect(self._render_done)
         self.render_job.start()
@@ -980,6 +1014,23 @@ class MainWindow(QMainWindow):
         except (ValueError, TypeError):
             pass
 
+    def _apply_saved_viz(self):
+        raw = self.settings.value("viz", None)
+        if not raw:
+            return
+        try:
+            pr = viz_from_dict(json.loads(raw))
+        except (ValueError, TypeError):
+            return
+        v = self.viz
+        v.preset.blockSignals(True)
+        v.preset.setCurrentIndex(max(v.preset.findText(self.settings.value("viz_preset", "")), 1))
+        v.preset.blockSignals(False)
+        v.apply(pr)
+        v.enable.blockSignals(True)
+        v.enable.setChecked(pr.enabled)
+        v.enable.blockSignals(False)
+
     def _save_settings(self):
         s = self.settings
         s.setValue("geometry", self.saveGeometry())
@@ -990,6 +1041,8 @@ class MainWindow(QMainWindow):
         s.setValue("encoder", self.enc.currentData())
         s.setValue("preset", self.preset.currentText())
         s.setValue("style", json.dumps(asdict(self._current_preset())))
+        s.setValue("viz", json.dumps(asdict(self.viz.settings())))
+        s.setValue("viz_preset", self.viz.preset.currentText())
 
     def closeEvent(self, e):
         self._save_settings()
@@ -1018,6 +1071,8 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Lyric Video Maker")
     theme.apply(app)
+    from .wheelguard import install_wheel_guard
+    install_wheel_guard(app)
     w = MainWindow()
     w.show()
     sys.exit(app.exec())

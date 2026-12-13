@@ -1,6 +1,6 @@
 # Lyric Video Maker
 
-Audio + LRC lyrics + GIF/MP4/PNG/JPG background → karaoke-style MP4 (FFmpeg + ASS `\kf` fill).
+Audio + LRC lyrics + GIF/MP4/PNG/JPG background → karaoke-style MP4 (FFmpeg + ASS `\kf` fill), with an optional music visualizer.
 
 ## Run
 ```
@@ -57,3 +57,31 @@ Progress is autosaved to `%APPDATA%\LyricVideoMaker\sessions` and offered back o
 The key is stored only in Windows Credential Manager (via `keyring`), never in a file, the settings or logs. With no key the app works as before.
 Auto-alignment uploads a compressed (mono 64 kbps) copy of the song to Replicate; usage is billed to your own Replicate account.
 The WhisperX model version is looked up from Replicate each time it runs, not hardcoded.
+
+## Visualizer
+Tick **Visualizer > Enable** to get visuals that react to the music. Lyrics are optional: with no LRC loaded you get music + visuals only.
+With it off, rendering works exactly as before.
+
+- **Background:** the usual GIF / MP4 / PNG / JPG, or a solid colour, or a two-colour gradient (vertical, horizontal, diagonal).
+- **Logo:** PNG (transparent) or JPG, centre or any corner, size slider. Effects, each with on/off + strength: pulse (scales with a band),
+  glow (halo brightens on beats), slow rotation, shake on beats.
+- **Frame effects:** zoom pulse, flash on beats (colour), breathing vignette, screen shake, RGB split on beats, colour tint shift, border glow.
+  Each band-driven effect has a "Driven by" choice: Bass / Mids / Highs / Overall. Flash, RGB split and logo shake follow beat onsets.
+- **Shapes:** spectrum bars (bottom or top, optional mirrored), spectrum ring around the logo (or screen centre), waveform line,
+  particle bursts on beats. Per shape: colour or gradient, opacity, size/height, count, position.
+- **Controls:** global *Sensitivity* (scales every effect) and *Smoothing* (fast attack, smooth release).
+- **Presets:** 8 built-in (Club Pulse, Chill Glow, Neon Ring, Retro Bars, Minimal Logo, Bass Shake, Dreamy, Particle Burst).
+  The disk icon saves your own to `%APPDATA%\LyricVideoMaker\vizpresets`. A preset never changes your logo file or the on/off switch.
+- **Preview:** the still preview shows the visuals (and lyrics, if loaded) at the scrubber position; *Preview 5s clip* includes them with audio.
+
+How it works: FFmpeg decodes the song to mono 22.05 kHz PCM; numpy computes, per video frame (30 fps), loudness, bass (20-150 Hz),
+mids (150-2000 Hz), highs (2-8 kHz), a 96-band spectrum, a waveform slice and beat onsets (spectral flux + peak picking).
+The analysis is cached per audio file (path + size + mtime) in `%APPDATA%\LyricVideoMaker\analysis`, so re-renders and previews skip it.
+Sensitivity and smoothing are applied afterwards, so changing them never re-analyses.
+Frames are composed one at a time with Pillow and piped as raw RGB into FFmpeg, which adds the audio, burns the lyrics ASS on top and
+encodes (Auto / NVENC / CPU as usual). Memory stays flat (a 5-minute song analyses in under 100 MB, one frame in flight at render time).
+Expect roughly 2x real time at 1080p with many effects on (about 10 min for a 5-minute song); fewer effects render faster.
+Cancel stops both FFmpeg processes immediately.
+
+Tests: `tests/test_visualizer.py` covers band energy, beat detection on a synthetic click track, smoothing, caching, frame-to-time
+mapping, presets, and renders a 3-second clip end to end (skipped if FFmpeg is missing).
