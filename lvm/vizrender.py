@@ -450,9 +450,26 @@ class VizRequest:
     length: float | None = None      # None -> whole song
     audio_dur: float | None = None
     fast: bool = False               # preview clip: veryfast x264
+    clip: object = None              # clips.ClipFx: render [start, start+length] with fades / end card
+
+
+def _build_clip_encode_cmd(r: VizRequest, length: float) -> list[str]:
+    from . import clips
+    fx = r.clip
+    cmd = [r.ffmpeg, "-y", "-hide_banner", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{r.w}x{r.h}", "-framerate", str(r.fps), "-i", "pipe:0"]
+    extra, a_idx, l_idx, k_idx = clips.clip_inputs(r.audio, r.start, length, fx)
+    graph = clips.clip_graph(r.start, length, fx, r.ass, r.fontsdir, r.w, r.h, [], l_idx, a_idx, k_idx)
+    codec = (["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"] if r.fast
+             else ff._video_codec_args(r.encoder))
+    cmd += [*extra, "-filter_complex", graph, "-map", "[v]", *codec]
+    cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] if a_idx is not None else ["-an"]
+    return cmd + ["-t", f"{length + max(fx.card, 0.0):.3f}", "-movflags", "+faststart", r.out]
 
 
 def build_encode_cmd(r: VizRequest, length: float) -> list[str]:
+    if r.clip is not None:
+        return _build_clip_encode_cmd(r, length)
     vf = []
     if r.ass:
         vf = ([f"setpts=PTS+{r.start:.3f}/TB", ff.ass_filter(r.ass, r.fontsdir), "setpts=PTS-STARTPTS"]
@@ -486,8 +503,9 @@ def render_video(r: VizRequest, on_progress=None, cancel: Cancel | None = None) 
     length = r.length or r.audio_dur
     if not length:
         return False, "Unknown duration."
-    n = an.frame_count(length, r.fps)
-    i0 = an.frame_index(r.start, r.fps)
+    card = max(getattr(r.clip, "card", 0.0), 0.0) if r.clip is not None else 0.0
+    n = an.frame_count(length + card, r.fps)    # frames continue under the end card
+    i0 = an.frame_index(r.start, r.fps)         # analysis offset: same frame as the full video at r.start
     try:
         feats = load_features(r, i0 + n)
     except (RuntimeError, OSError) as e:

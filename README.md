@@ -85,3 +85,64 @@ Cancel stops both FFmpeg processes immediately.
 
 Tests: `tests/test_visualizer.py` covers band energy, beat detection on a synthetic click track, smoothing, caching, frame-to-time
 mapping, presets, and renders a 3-second clip end to end (skipped if FFmpeg is missing).
+
+## Clips & Shorts
+Tick **Clips & Shorts > Clip** to render only part of the song, e.g. a vertical short. With it off, Render makes the full song as before.
+
+- **Range:** tick lyric lines in the list (the start is the first ticked line's start, the end the last ticked line's end; lines
+  between two ticks are included), drag the two handles on the bar under the preview scrubber, or type times as `mm:ss.xx`.
+  Optional padding before/after (default 0.5 s each) applies to ticked lines. The clip length is shown live.
+  Quick length buttons (15 / 30 / 60 / 90 s) extend from the start and snap the end to the nearest line end (exact length with no lyrics).
+  Without lyrics (visualizer-only songs) the range comes from the handles or typed times.
+- **Rendering:** only the selected range is rendered. Lyrics, effects and the visualizer keep the song's absolute timing (the lyrics ASS
+  is drawn with the frame time shifted to the clip start, the audio is seeked, and the visualizer reads the cached analysis from the
+  clip start's frame), so every frame matches the full video. A line that is mid-word at the clip start shows up already in progress.
+- **Output:** turning Clip on switches the resolution to 1080x1920 (the dropdown still works; turning Clip off restores the previous one).
+  Default file name: `<song name> - clip <start>-<end>.mp4` (e.g. `My Song - clip 0m45s-1m15s.mp4`), next to the main output.
+- **Fades:** audio and video fade in (default 0.5 s) and out (default 1.0 s).
+- **End card (optional):** 2-6 s after the clip with your text (e.g. "Full song on YouTube"), an optional channel handle and an
+  optional note (e.g. "Link in bio"). By default it follows the lyric style (see *End card style* below): the background keeps running
+  (dimmed), the music fades out at the clip end, and the visualizer logo is shown if one is loaded (with the visualizer on, its own logo
+  stays visible and no second one is added).
+- **Preview 5s clip** starts at the clip start while Clip is on.
+- **Queue:** *Add to queue* saves the current range and file name; *Render queue* renders all queued clips one after another with
+  progress per clip. Cancel stops the current clip and skips the rest.
+- Clip on/off, padding, fades and end card settings are remembered between sessions.
+
+### End card style
+The **End card style** section (shown while Clip is on) styles the card on its own. *Match lyrics style* (on by default) keeps the
+behaviour above; turn it off to unlock:
+
+- **Text:** main text, handle and note each have their own font (bundled + custom), size, colour, outline colour and thickness, shadow,
+  bold / italic, UPPERCASE, letter spacing and entrance. Empty lines are left out. Sizes are for a 1080 px short side and scale with the
+  resolution, so a card looks the same in 9:16, 16:9 or square.
+- **Position & layout:** centre, upper third, lower third, top or bottom, plus X/Y offset sliders (percent of the frame; the block is
+  kept on screen), line spacing and left / centre / right alignment. Logo on/off, size and above/below the text.
+- **Animation:** per-line entrance (none, fade, pop, slide up, slide from side, zoom, typewriter) with a shared entrance length; *Stagger*
+  starts each line a set delay after the previous one. All lines fade out at the very end (duration slider). Optional idle motion while
+  on screen: slow pulse or float.
+- **Background:** dimmed video, blurred video (blur + dim sliders), solid colour, gradient, or an image (falls back to dimmed video if
+  the image is missing). *Crossfade into card* blends the card background in instead of cutting.
+- **Audio:** *Keep music playing under the card* continues the song from the clip end, ramps it to the chosen volume over 0.6 s and fades
+  it out with the card. Off: the music fades out at the clip end and the card is silent (as before).
+- **Presets:** 4 built-in (Clean, Bold Pop, Neon, Minimal); the disk icon saves your own to `%APPDATA%\LyricVideoMaker\cardpresets`,
+  separate from lyric presets. A preset never changes the Match toggle or your background image.
+- **Preview end card** renders just the card (from the clip end, or the scrubber when Clip is off) and plays it.
+- All end card settings are remembered between sessions.
+
+With a custom style the card is written to its own ASS file and drawn over its background layer; with *Match lyrics style* it is part of
+the lyric ASS as before. Tests: `tests/test_endcard.py` (style independence, positions/offsets, staggered entrances, music-under-card
+audio timing, presets, panel round trip, and an end-to-end clip with a custom card).
+
+### Trim video
+**Clips & Shorts > Trim video…** cuts any MP4: load it, set start/end with the handles (the preview shows the frame at the handle) or
+typed times, and *Play selection* to check it.
+
+- **Fast:** stream copy, no re-encode, instant and lossless. The start snaps to the keyframe at or before your start point, so the cut
+  can begin up to a few seconds early. No fades or crop.
+- **Precise:** re-encodes with the current encoder setting for an exact cut, with optional fades and an optional crop to vertical
+  1080x1920: drag the 9:16 window in the preview to choose the part of a landscape video to keep.
+
+Tests: `tests/test_clips.py` covers the line ticklist to range conversion, padding and snapping, lyric/analysis timing offsets, mid-line
+starts, file naming, end card, fast and precise trim commands, and renders a short clip with an end card end to end (its first frame is
+compared with the full video's frame at the same time) plus real fast/precise trims (skipped if FFmpeg is missing).

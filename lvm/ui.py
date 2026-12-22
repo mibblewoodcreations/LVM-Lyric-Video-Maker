@@ -18,7 +18,10 @@ from PySide6.QtWidgets import (
 
 from . import ffmpeg as ff
 from . import align, fonts
-from . import theme, vizrender
+from . import clips, theme, vizrender
+from .clip_ui import ClipPanel, RangeBar
+from .card_ui import CardPanel
+from . import endcard
 from .vizsettings import viz_from_dict
 from .viz_ui import VizPanel
 from .ass import generate_ass
@@ -77,6 +80,8 @@ class MainWindow(QMainWindow):
         self.pending = False
         self.rtmp = self.ptmp = None
         self.render_args: dict = {}
+        self.queue: dict | None = None       # batch clip render state
+        self._res_before = ""
         self.render_enc = "libx264"
         self.t0 = 0.0
         self.last_p = 0.0
@@ -92,6 +97,7 @@ class MainWindow(QMainWindow):
         self._reload_presets(self._saved_preset)
         self._apply_saved_style()
         self._apply_saved_viz()
+        self._apply_saved_clip()
         self._update_enc_label()
         if self.exe:
             self._run(lambda: ff.detect_nvenc(self.exe), self._nvenc_ready)
@@ -150,7 +156,7 @@ class MainWindow(QMainWindow):
         self.cancel_btn = QPushButton(" Cancel")
         self.cancel_btn.setIcon(icon("stop", theme.TEXT))
         self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(lambda: self.render_job and self.render_job.cancel())
+        self.cancel_btn.clicked.connect(self._cancel_render)
         self.render_btn = QPushButton(" Render")
         self.render_btn.setObjectName("render")
         self.render_btn.setIcon(icon("play", "white"))
@@ -211,6 +217,13 @@ class MainWindow(QMainWindow):
         self.viz = VizPanel(self, self._schedule_preview)
         v.addWidget(self.viz.section)
 
+        self.clipp = ClipPanel(self._clip_range, self._clip_toggled, self._open_trim, self._render_queue)
+        v.addWidget(self.clipp.section)
+        self.cardp = CardPanel(self, self._card_preview)
+        self.cardp.set_fonts(self._font_families())
+        self.cardp.section.setVisible(False)
+        v.addWidget(self.cardp.section)
+
         v.addWidget(self._align_section())
 
         out = Section("Output", "file-export")
@@ -238,6 +251,7 @@ class MainWindow(QMainWindow):
         form.addRow("Encoder", self.enc)
         form.addRow("Save to", oh)
         out.body.addLayout(form)
+        self.out.textChanged.connect(self._update_clip_song)
         v.addWidget(out)
         v.addStretch()
 
@@ -448,9 +462,14 @@ class MainWindow(QMainWindow):
         for fam in sorted(fams) + sorted(custom) + system:
             self._font_item(fam)
         self.font.blockSignals(False)
+        if hasattr(self, "cardp"):
+            self.cardp.set_fonts(self._font_families())
         if keep:
             self._set_font(keep)
         self._on_font()
+
+    def _font_families(self) -> list[str]:
+        return [self.font.itemData(i) for i in range(self.font.count())]
 
     def _font_item(self, fam: str):
         self.font.addItem(fam, fam)
@@ -518,7 +537,71 @@ class MainWindow(QMainWindow):
         sh.addWidget(self.tlabel)
         sh.addWidget(self.slider, 1)
         v.addLayout(sh)
+        rh = QHBoxLayout()
+        rh.setContentsMargins(0, 0, 0, 0)
+        cl = QLabel("Clip")
+        cl.setObjectName("muted")
+        cl.setMinimumWidth(80)
+        self.rangebar = RangeBar()
+        self.rangebar.rangeChanged.connect(lambda s, e: self.clipp.set_range(s, e))
+        self.rangebar.handleMoved.connect(lambda t: self.slider.setValue(int(round(t * 10))))
+        self.rangebar_row = QWidget()
+        self.rangebar_row.setLayout(rh)
+        rh.addWidget(cl)
+        rh.addWidget(self.rangebar, 1)
+        self.rangebar_row.setVisible(False)
+        v.addWidget(self.rangebar_row)
         return w
+
+    # ---------- clips & shorts ----------
+    def _events(self) -> list:
+        if not self.paths["lrc"] or not os.path.isfile(self.paths["lrc"]):
+            return []
+        try:
+            return resolve(parse_lrc(read_lrc_file(self.paths["lrc"])), self.audio_dur)
+        except LrcError:
+            return []
+
+    def _refresh_clip_lines(self):
+        self.clipp.set_lines(self._events())
+
+    def _clip_range(self, s: float, e: float):
+        self.rangebar.set_range(s, e)
+        if self.clipp.is_on():
+            self.slider.setValue(int(round(s * 10)))
+
+    def _clip_toggled(self, on: bool):
+        self.rangebar_row.setVisible(on)
+        self.cardp.section.setVisible(on)
+        if on:
+            self._res_before = self.res.currentText()
+            self.res.setCurrentIndex(max(self.res.findText(clips.CLIP_RES), 0))
+            self.slider.setValue(int(round(self.clipp.start * 10)))
+        elif self._res_before:
+            self.res.setCurrentIndex(max(self.res.findText(self._res_before), 0))
+        self._update_clip_song()
+        self._schedule_preview()
+
+    def _update_clip_song(self, *_):
+        song = self.paths["audio"] or self.paths["lrc"]
+        out = self.out.text().strip()
+        self.clipp.set_song(song, os.path.dirname(out) if out else (os.path.dirname(song) if song else
+                                                                   self.dirs.get("out", "")))
+
+    def _card_logo(self) -> str | None:
+        lp = self.viz.logo_path
+        if lp and os.path.isfile(lp) and not self.viz.is_on():   # visualizer on: it already draws the logo
+            return lp
+        return None
+
+    def _open_trim(self):
+        if not self.exe:
+            return self._error(FFMPEG_MSG)
+        from .trim_ui import TrimDialog
+        dlg = TrimDialog(self, self.exe, self._chosen_encoder, self.dirs.get("out", ""))
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.show()
+        self._trim_dlg = dlg
 
     # ---------- scrubber ----------
     def _scrub_max(self) -> float:
@@ -528,6 +611,9 @@ class MainWindow(QMainWindow):
         self.slider.blockSignals(True)
         self.slider.setRange(0, max(int(self._scrub_max() * 10), 10))
         self.slider.blockSignals(False)
+        self.rangebar.set_maximum(self._scrub_max())
+        self.clipp.set_duration(self.audio_dur)
+        self.rangebar.set_range(self.clipp.start, self.clipp.end)
         self._on_scrub(self.slider.value(), refresh=False)
 
     def _on_scrub(self, v, refresh=True):
@@ -622,6 +708,8 @@ class MainWindow(QMainWindow):
             enh = any(l.words for l in lines)
             zone.set_info(name, f"{len(lines)} lines" + (" · word timing" if enh else ""), tooltip=path)
             self._update_scrub_range()
+            self._refresh_clip_lines()
+            self._update_clip_song()
             self.slider.setValue(int((lines[0].start + 1.5) * 10))
         elif kind == "audio":
             self.paths[kind] = path
@@ -629,6 +717,7 @@ class MainWindow(QMainWindow):
             zone.set_info(name, "Reading…", tooltip=path)
             if not self.out.text():
                 self.out.setText(os.path.splitext(path)[0] + ".mp4")
+            self._update_clip_song()
             if self.exe:
                 self._run(lambda: ff.probe_duration(self.exe, path), lambda d: self._audio_ready(path, d))
         else:
@@ -652,6 +741,7 @@ class MainWindow(QMainWindow):
         self.zones["audio"].set_info(os.path.basename(path), fmt_time(dur) if dur else "Duration unknown",
                                      tooltip=path)
         self._update_scrub_range()
+        self._refresh_clip_lines()
         self._schedule_preview()
 
     def _bg_ready(self, path, res):
@@ -675,6 +765,8 @@ class MainWindow(QMainWindow):
         else:
             self.lrc_end = None
         self._update_scrub_range()
+        self._refresh_clip_lines()
+        self._update_clip_song()
         self._schedule_preview()
 
     def dragEnterEvent(self, e):
@@ -722,17 +814,27 @@ class MainWindow(QMainWindow):
     def _error(self, msg: str):
         QMessageBox.critical(self, "Lyric Video Maker", msg)
 
-    def _build_ass(self, tmp: str, dur: float | None) -> str | None:
-        if not self.paths["lrc"]:
+    def _build_ass(self, tmp: str, dur: float | None, clip: tuple | None = None) -> str | None:
+        """clip = (start, length, ClipFx): lyrics stop at the clip end when an end card follows it."""
+        card = bool(clip) and clip[2].card > 0
+        if not self.paths["lrc"] and not card:
             return None   # visualizer-only: no lyrics
-        try:
-            lines = parse_lrc(read_lrc_file(self.paths["lrc"]))
-            if dur:
-                check_fits_audio(lines, dur)
-        except LrcError as e:
-            raise UserError(str(e))
         w, h = ff.RESOLUTIONS[self.res.currentText()]
-        ass = generate_ass(resolve(lines, dur), self._current_preset(), w, h)
+        p = self._current_preset()
+        ass = None
+        if self.paths["lrc"]:
+            try:
+                lines = parse_lrc(read_lrc_file(self.paths["lrc"]))
+                if dur:
+                    check_fits_audio(lines, dur)
+            except LrcError as e:
+                raise UserError(str(e))
+            events = resolve(lines, dur)
+            if card:
+                events = clips.trim_events(events, clip[0] + clip[1])
+            ass = generate_ass(events, p, w, h)
+        if card:
+            ass = clips.add_end_card(ass, p, w, h, clip[0] + clip[1], clip[2])
         path = os.path.join(tmp, "lyrics.ass")
         with open(path, "w", encoding="utf-8-sig") as fh:
             fh.write(ass)
@@ -802,7 +904,7 @@ class MainWindow(QMainWindow):
         audio = self.paths["audio"] if self.paths["audio"] and os.path.isfile(self.paths["audio"]) else None
         self.clip_out = os.path.join(tmp, "clip.mp4")
         if self.viz.is_on():
-            req = self._viz_req(ass, w, h, out=self.clip_out, start=self.slider.value() / 10, length=5.0, fast=True)
+            req = self._viz_req(ass, w, h, out=self.clip_out, start=self._preview_start(), length=5.0, fast=True)
             self.clip_btn.setEnabled(False)
             self.statusBar().showMessage("Rendering 5 s preview clip…")
             self.clip_job = FuncJob(lambda c, p: vizrender.render_video(req, p, c))
@@ -810,18 +912,60 @@ class MainWindow(QMainWindow):
             self.clip_job.start()
             return
         cmd = ff.build_clip_cmd(self.exe, audio, self.paths["bg"] or None, ass, self.clip_out, w, h,
-                                self.slider.value() / 10, 5.0, self.bg_dur, self._fontsdir())
+                                self._preview_start(), 5.0, self.bg_dur, self._fontsdir())
         self.clip_btn.setEnabled(False)
         self.statusBar().showMessage("Rendering 5 s preview clip…")
         self.clip_job = Job(cmd, 5.0)
         self.clip_job.finished_ok.connect(self._clip_done)
         self.clip_job.start()
 
+    def _card_preview(self):
+        """Render just the end card (after one frame of the clip end) and play it."""
+        if self.clip_job or self.render_job:
+            return
+        w, h = ff.RESOLUTIONS[self.res.currentText()]
+        lead = 1 / ff.FPS
+        try:
+            if not self.exe:
+                raise UserError(FFMPEG_MSG)
+            fx = self.clipp.fx(self._card_logo(), self.cardp.style(), force_card=True)
+            if not (fx.card_text.strip() or fx.card_handle.strip() or fx.card_note.strip()):
+                raise UserError("Type the end card text in Clips & Shorts first.")
+            fx = replace(fx, fade_in=0.0)
+            s = self.clipp.end if self.clipp.is_on() else self.slider.value() / 10
+            if self.audio_dur:
+                s = min(s, max(self.audio_dur - lead, 0.0))
+            tmp = tempfile.mkdtemp(prefix="lvm_card_")
+            self.clip_dirs.append(tmp)
+            ass = self._build_ass(tmp, self.audio_dur, (s, lead, fx))
+            fx = clips.prepare_fx(fx, w, h, s, lead, tmp)
+        except UserError as e:
+            return self._error(str(e))
+        audio = self.paths["audio"] if self.paths["audio"] and os.path.isfile(self.paths["audio"]) else None
+        self.clip_out = os.path.join(tmp, "card.mp4")
+        if self.viz.is_on():
+            req = self._viz_req(ass, w, h, out=self.clip_out, start=s, length=lead, clip=fx, fast=True)
+            self.clip_job = FuncJob(lambda c, p: vizrender.render_video(req, p, c))
+        else:
+            self.clip_job = Job(clips.build_clip_render_cmd(self.exe, audio, self.paths["bg"] or None, ass,
+                                                            self.clip_out, w, h, s, lead, fx, self.bg_dur, "libx264",
+                                                            self._fontsdir()), lead + fx.card)
+        self.clip_btn.setEnabled(False)
+        self.cardp.preview_btn.setEnabled(False)
+        self.statusBar().showMessage("Rendering end card preview…")
+        self.clip_job.finished_ok.connect(self._clip_done)
+        self.clip_job.start()
+
+    def _preview_start(self) -> float:
+        """'Preview 5s clip' starts at the clip start when Clip is on, else at the scrubber."""
+        return self.clipp.start if self.clipp.is_on() else self.slider.value() / 10
+
     def _clip_done(self, ok: bool, msg: str):
         job, self.clip_job = self.clip_job, None
         if job:
             self._release(job)
         self.clip_btn.setEnabled(True)
+        self.cardp.preview_btn.setEnabled(True)
         self.statusBar().clearMessage()
         if not ok:
             if msg != "Cancelled":
@@ -888,34 +1032,60 @@ class MainWindow(QMainWindow):
             shutil.rmtree(d, ignore_errors=True)
 
     def _render(self):
+        if self.render_job:
+            return
         try:
-            if not self.exe:
-                raise UserError(FFMPEG_MSG)
-            viz = self.viz.is_on()
-            if not self.paths["lrc"] and not viz:
-                raise UserError("Choose a lyrics (.lrc) file.")
-            if not self.paths["audio"]:
-                raise UserError("Choose an audio file.")
-            if not self.paths["bg"] and not viz:
-                raise UserError("Choose a background (GIF, MP4, PNG or JPG).")
-            out = self.out.text().strip()
-            if not out:
-                raise UserError("Choose an output path.")
-            for label, k in (("Lyrics", "lrc"), ("Audio", "audio"), ("Background", "bg")):
-                if self.paths[k] and not os.path.isfile(self.paths[k]):
-                    raise UserError(f"{label} file not found:\n{self.paths[k]}")
-            dur = self.audio_dur or ff.probe_duration(self.exe, self.paths["audio"])
-            if not dur:
-                raise UserError(f"FFmpeg could not read the audio file:\n{self.paths['audio']}")
-            self._rm(self.rtmp)
-            self.rtmp = tempfile.mkdtemp(prefix="lvm_")
-            ass = self._build_ass(self.rtmp, dur)
+            clip = (self.clipp.start, self.clipp.end, self.clipp.out_path()) if self.clipp.is_on() else None
+            self.render_args = self._prepare_render(clip)
         except UserError as e:
             return self._error(str(e))
-        w, h = ff.RESOLUTIONS[self.res.currentText()]
-        self.render_args = dict(audio=self.paths["audio"], bg=self.paths["bg"], ass=ass, out=out, w=w, h=h, dur=dur,
-                                fonts=self._fontsdir(), viz=self._viz_req(ass, w, h, out=out) if viz else None)
         self._start_render(self._chosen_encoder())
+
+    def _clip_out(self, out: str) -> str:
+        out = out.strip()
+        if out and not os.path.isabs(out):
+            base = self.out.text().strip()
+            out = os.path.join(os.path.dirname(base) if base else self.dirs.get("out", ""), out)
+        return os.path.normpath(out) if out else ""
+
+    def _prepare_render(self, clip: tuple | None = None) -> dict:
+        """Validate inputs and write the ASS. clip = (start, end, out) or None for the full song. Raises UserError."""
+        if not self.exe:
+            raise UserError(FFMPEG_MSG)
+        viz = self.viz.is_on()
+        if not self.paths["lrc"] and not viz:
+            raise UserError("Choose a lyrics (.lrc) file.")
+        if not self.paths["audio"]:
+            raise UserError("Choose an audio file.")
+        if not self.paths["bg"] and not viz:
+            raise UserError("Choose a background (GIF, MP4, PNG or JPG).")
+        out = self._clip_out(clip[2]) if clip else self.out.text().strip()
+        if not out:
+            raise UserError("Choose an output path.")
+        for label, k in (("Lyrics", "lrc"), ("Audio", "audio"), ("Background", "bg")):
+            if self.paths[k] and not os.path.isfile(self.paths[k]):
+                raise UserError(f"{label} file not found:\n{self.paths[k]}")
+        dur = self.audio_dur or ff.probe_duration(self.exe, self.paths["audio"])
+        if not dur:
+            raise UserError(f"FFmpeg could not read the audio file:\n{self.paths['audio']}")
+        cl = None
+        if clip:
+            s, e = clips.clamp_range(clip[0], clip[1], dur)
+            if e - s < clips.MIN_CLIP:
+                raise UserError(f"The clip must be at least {clips.MIN_CLIP} s long and inside the song.")
+            cl = (s, e - s, self.clipp.fx(self._card_logo(), self.cardp.style()))
+        self._rm(self.rtmp)
+        self.rtmp = tempfile.mkdtemp(prefix="lvm_")
+        ass = self._build_ass(self.rtmp, dur, cl)
+        w, h = ff.RESOLUTIONS[self.res.currentText()]
+        if cl:   # custom end card style: own ASS + background layer
+            cl = (cl[0], cl[1], clips.prepare_fx(cl[2], w, h, cl[0], cl[1], self.rtmp))
+        vreq = None
+        if viz:
+            vreq = (self._viz_req(ass, w, h, out=out, start=cl[0], length=cl[1], clip=cl[2]) if cl
+                    else self._viz_req(ass, w, h, out=out))
+        return dict(audio=self.paths["audio"], bg=self.paths["bg"], ass=ass, out=out, w=w, h=h, dur=dur,
+                    fonts=self._fontsdir(), viz=vreq, clip=cl)
 
     def _start_render(self, encoder: str):
         a = self.render_args
@@ -923,14 +1093,21 @@ class MainWindow(QMainWindow):
         self.bar.setValue(0)
         self.render_btn.setEnabled(False)
         self.clip_btn.setEnabled(False)
+        self.clipp.set_busy(True)
         self.cancel_btn.setEnabled(True)
         self.t0, self.last_p = time.monotonic(), 0.0
         self.tick.start()
         self._tick()
         self.statusBar().showMessage(f"Rendering with {ff.ENCODERS[encoder]}…")
+        cl = a.get("clip")
         if a["viz"]:
-            req = replace(a["viz"], encoder=encoder, length=None, audio_dur=a["dur"])
+            req = (replace(a["viz"], encoder=encoder, audio_dur=a["dur"]) if cl
+                   else replace(a["viz"], encoder=encoder, length=None, audio_dur=a["dur"]))
             self.render_job = FuncJob(lambda c, p: vizrender.render_video(req, p, c))
+        elif cl:
+            self.render_job = Job(clips.build_clip_render_cmd(
+                self.exe, a["audio"], a["bg"] or None, a["ass"], a["out"], a["w"], a["h"], cl[0], cl[1], cl[2],
+                self.bg_dur, encoder, a["fonts"]), cl[1] + cl[2].card)
         else:
             self.render_job = Job(ff.build_render_cmd(self.exe, a["audio"], a["bg"], a["ass"], a["out"], a["w"],
                                                       a["h"], a["dur"], encoder, a["fonts"]), a["dur"])
@@ -939,6 +1116,8 @@ class MainWindow(QMainWindow):
         self.render_job.start()
 
     def _on_progress(self, v: float):
+        if self.queue and int(v * 100) != int(self.last_p * 100):
+            self.clipp.set_status(self.queue["i"], f"{int(v * 100)}%")
         self.last_p = v
         self.bar.setValue(int(v * 1000))
         self._tick()
@@ -953,8 +1132,11 @@ class MainWindow(QMainWindow):
         if job:
             self._release(job)
         self.tick.stop()
+        if self.queue:
+            return self._queue_step_done(ok, msg)
         self.render_btn.setEnabled(True)
         self.clip_btn.setEnabled(True)
+        self.clipp.set_busy(False)
         self.cancel_btn.setEnabled(False)
         out = self.render_args.get("out", "")
         el = time.monotonic() - self.t0
@@ -985,6 +1167,85 @@ class MainWindow(QMainWindow):
                     self._error(f"FFmpeg failed:\n\n{msg}")
         self._rm(self.rtmp)
         self.rtmp = None
+        self._schedule_preview()
+
+    # ---------- render queue ----------
+    def _cancel_render(self):
+        if self.queue:
+            self.queue["cancelled"] = True
+        if self.render_job:
+            self.render_job.cancel()
+
+    def _render_queue(self):
+        if self.render_job:
+            return
+        items = self.clipp.queued()
+        if not items:
+            return self._error('The queue is empty: set a clip range and press "Add to queue".')
+        self.queue = {"items": items, "i": -1, "done": 0, "failed": 0, "cancelled": False, "t0": time.monotonic()}
+        for r in range(len(items)):
+            self.clipp.set_status(r, "Queued")
+        self._queue_next()
+
+    def _queue_next(self):
+        q = self.queue
+        while True:
+            if q["cancelled"]:
+                return self._queue_finished()
+            q["i"] += 1
+            if q["i"] >= len(q["items"]):
+                return self._queue_finished()
+            it = q["items"][q["i"]]
+            try:
+                self.render_args = self._prepare_render((it["start"], it["end"], it["out"]))
+            except UserError as e:
+                q["failed"] += 1
+                self.clipp.set_status(q["i"], "Failed: " + str(e).splitlines()[0])
+                continue
+            self.clipp.set_status(q["i"], "0%")
+            self.last_p = 0.0
+            self._start_render(self._chosen_encoder())
+            self.statusBar().showMessage(f"Rendering clip {q['i'] + 1} of {len(q['items'])}…")
+            return
+
+    def _queue_step_done(self, ok: bool, msg: str):
+        q = self.queue
+        out = self.render_args.get("out", "")
+        if ok:
+            q["done"] += 1
+            self.clipp.set_status(q["i"], "Done")
+        else:
+            if os.path.exists(out):
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+            if msg != "Cancelled" and self.render_enc == "h264_nvenc":
+                self.clipp.set_status(q["i"], "NVENC failed, retrying on CPU…")
+                return self._start_render("libx264")
+            if msg == "Cancelled":
+                self.clipp.set_status(q["i"], "Cancelled")
+            else:
+                q["failed"] += 1
+                self.clipp.set_status(q["i"], "Failed: " + (msg.strip().splitlines() or ["FFmpeg error"])[-1][:80])
+        self._rm(self.rtmp)
+        self.rtmp = None
+        self._queue_next()
+
+    def _queue_finished(self):
+        q, self.queue = self.queue, None
+        for k in range(q["i"] + 1, len(q["items"])):
+            self.clipp.set_status(k, "Skipped")
+        self.render_btn.setEnabled(True)
+        self.clip_btn.setEnabled(True)
+        self.clipp.set_busy(False)
+        self.cancel_btn.setEnabled(False)
+        self.bar.setValue(0 if q["cancelled"] else 1000)
+        self.timing.setText(f"Queue: {fmt_time(time.monotonic() - q['t0'])}")
+        summary = f"{q['done']} of {len(q['items'])} clips rendered" + (f", {q['failed']} failed" if q["failed"] else "")
+        self.statusBar().showMessage(("Queue cancelled: " if q["cancelled"] else "Queue finished: ") + summary)
+        if not q["cancelled"]:
+            QMessageBox.information(self, "Lyric Video Maker", summary + ".")
         self._schedule_preview()
 
     # ---------- settings ----------
@@ -1031,8 +1292,27 @@ class MainWindow(QMainWindow):
         v.enable.setChecked(pr.enabled)
         v.enable.blockSignals(False)
 
+    def _apply_saved_clip(self):
+        raw = self.settings.value("clip", None)
+        if raw:
+            try:
+                self.clipp.restore(json.loads(raw))
+            except (ValueError, TypeError, AttributeError):
+                pass
+        self.rangebar_row.setVisible(self.clipp.is_on())
+        self.cardp.section.setVisible(self.clipp.is_on())
+        raw = self.settings.value("card_style", None)
+        if raw:
+            try:
+                self.cardp.restore(endcard.card_from_dict(json.loads(raw)), self.settings.value("card_preset", ""))
+            except (ValueError, TypeError, AttributeError):
+                pass
+
     def _save_settings(self):
         s = self.settings
+        s.setValue("clip", json.dumps(self.clipp.state()))
+        s.setValue("card_style", json.dumps(endcard.card_to_dict(self.cardp.style())))
+        s.setValue("card_preset", self.cardp.preset.currentText())
         s.setValue("geometry", self.saveGeometry())
         s.setValue("splitter", self.split.saveState())
         for k, v in self.dirs.items():
@@ -1047,6 +1327,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         self._save_settings()
         self.ptimer.stop()
+        if self.queue:
+            self.queue["cancelled"] = True
         for j in (self.render_job, self.preview_job, self.clip_job):
             if j:
                 j.cancel()
